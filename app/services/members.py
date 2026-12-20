@@ -8,6 +8,7 @@ SELECT_MEMBER = """
            g.preferred_language, g.care_manager, g.risk_level, g.last_contact_at,
            g.last_contact_outcome, g.outreach_consent, g.enrollment_status,
            (g.outreach_consent = 'revoked' OR g.enrollment_status = 'deceased') AS do_not_contact,
+           g.hold_reason,
            ARRAY(
                SELECT m.mbr_id FROM member_ids m
                WHERE m.tenant_id = g.tenant_id AND m.golden_record_id = g.id ORDER BY m.mbr_id
@@ -17,7 +18,12 @@ SELECT_MEMBER = """
                    'measure', p.measure, 'status', p.status, 'closed_on', p.closed_on)
                FROM member_gaps p
                WHERE p.tenant_id = g.tenant_id AND p.golden_record_id = g.id ORDER BY p.measure
-           ) AS gaps
+           ) AS gaps,
+           ARRAY(
+               SELECT p.measure FROM member_gaps p
+               WHERE p.tenant_id = g.tenant_id AND p.golden_record_id = g.id AND p.unconfirmed
+               ORDER BY p.measure
+           ) AS unconfirmed_gaps
     FROM golden_records g
 """
 

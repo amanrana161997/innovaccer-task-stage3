@@ -18,6 +18,7 @@ def test_status_reconciles(api):
         "merged_into_another": 3,
         "pairs_waiting_for_review": 1,
         "do_not_contact": 13,
+        "identity_unconfirmed": 0,
         "open_gaps": 156,
         "closed_gaps": 4,
         "claims": 8,

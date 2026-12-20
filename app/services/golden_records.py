@@ -11,7 +11,6 @@ from app.services.matching import (
     normalize_phone,
 )
 from app.services.schema_v2 import from_v2
-from app.services.validation import parse_timestamp
 
 COLUMNS = (
     "first_name",
@@ -26,7 +25,11 @@ COLUMNS = (
     "last_contact_outcome",
     "outreach_consent",
     "enrollment_status",
+    "hold_reason",
 )
+# Most restrictive first.
+CONSENT_ORDER = ("revoked", "unknown", "granted")
+HOLD_REASON = "v1 and v2 details do not match; confirm identity before calling"
 NEVER = datetime.min.replace(tzinfo=timezone.utc)
 
 
@@ -78,6 +81,7 @@ def rebuild(conn, tenant_id: int):
     current = {mbr_id: max(v, key=version_order) for mbr_id, v in versions.items()}
     claims = load_closing_claims(conn, tenant_id)
     outcomes = load_outcomes(conn, tenant_id)
+    v2_limits = load_v2_limits(conn, tenant_id)
     same, different = load_decisions(conn, tenant_id)
     fields = [r.match for r in current.values()]
     groups = group_records(fields, same, different)
@@ -85,7 +89,7 @@ def rebuild(conn, tenant_id: int):
     golden = {}
     gaps = {}
     for group in groups:
-        golden[group[0]] = merge_fields(group, current, versions, outcomes)
+        golden[group[0]] = merge_fields(group, current, versions, outcomes, v2_limits)
         gaps[group[0]] = merge_gaps(group, current, versions, claims)
 
     save_history(conn, tenant_id, groups, same, different)
@@ -109,7 +113,8 @@ def refresh_contact(conn, tenant_id: int, golden_id: int):
     versions = load_versions(conn, tenant_id, group)
     current = {mbr_id: max(v, key=version_order) for mbr_id, v in versions.items()}
     outcomes = load_outcomes(conn, tenant_id, group)
-    values = merge_fields(group, current, versions, outcomes)
+    v2_limits = load_v2_limits(conn, tenant_id)
+    values = merge_fields(group, current, versions, outcomes, v2_limits)
     update_golden_record(conn, tenant_id, golden_id, values)
 
 
@@ -141,6 +146,21 @@ def load_versions(conn, tenant_id, mbr_ids=None) -> dict[str, list[SourceRecord]
             SourceRecord(record_id, mbr_id, data, event_at, snapshot_date, schema_version, match)
         )
     return versions
+
+
+def load_v2_limits(conn, tenant_id) -> dict[str, dict]:
+    """With v2 switched off, its consent and deaths still decide who must not be called."""
+    if v2_enabled():
+        return {}
+    return {
+        mbr_id: from_v2(data)
+        for mbr_id, data in conn.execute(
+            "SELECT DISTINCT ON (mbr_id) mbr_id, record_data FROM source_records"
+            " WHERE tenant_id = %s AND schema_version = 'v2'"
+            " ORDER BY mbr_id, event_at DESC, id DESC",
+            (tenant_id,),
+        )
+    }
 
 
 def load_closing_claims(conn, tenant_id) -> dict[str, list[Claim]]:
@@ -185,7 +205,7 @@ def pick_winner(group, current) -> SourceRecord:
     return min(tied, key=lambda r: (r.data["enrollment_status"] != "active", r.mbr_id))
 
 
-def merge_fields(group, current, versions, outcomes) -> tuple:
+def merge_fields(group, current, versions, outcomes, v2_limits) -> tuple:
     winner = pick_winner(group, current)
     values = {column: winner.data.get(column) for column in COLUMNS}
     values["phone"] = winner.match.phone
@@ -203,11 +223,16 @@ def merge_fields(group, current, versions, outcomes) -> tuple:
         values["last_contact_at"] = calls[-1].contacted_at
         values["last_contact_outcome"] = calls[-1].outcome
 
-    # Opt-out and death on any record apply to the person, even if another is newer.
-    if any(opted_out(versions[m]) for m in group):
-        values["outreach_consent"] = "revoked"
-    if any(r.data["enrollment_status"] == "deceased" for m in group for r in newest(versions[m])):
+    # The strictest consent and a death apply to the person, whichever record is newer.
+    latest = [r.data for m in group for r in latest_per_format(versions[m])]
+    latest += [v2_limits[m] for m in group if m in v2_limits]
+    values["outreach_consent"] = min(
+        (d["outreach_consent"] for d in latest), key=CONSENT_ORDER.index
+    )
+    if any(d["enrollment_status"] == "deceased" for d in latest):
         values["enrollment_status"] = "deceased"
+    if any(identity_changed(versions[m]) for m in group):
+        values["hold_reason"] = HOLD_REASON
     return tuple(values[column] for column in COLUMNS)
 
 
@@ -220,56 +245,68 @@ def latest_v1(group, versions) -> SourceRecord | None:
     return pick_winner(list(found), found) if found else None
 
 
-def newest(records: list[SourceRecord]) -> list[SourceRecord]:
-    """The newest record by event time, by snapshot and, during the overlap, from v2."""
-    found = [
-        max(records, key=version_order),
-        max(records, key=lambda r: (r.snapshot_date, r.id)),
-    ]
-    from_v2_file = [r for r in records if r.schema_version == "v2"]
-    if from_v2_file:
-        found.append(max(from_v2_file, key=version_order))
+def latest_per_format(records: list[SourceRecord]) -> list[SourceRecord]:
+    """For v1 and for v2, the newest record by event time and by snapshot."""
+    found = []
+    for version in ("v1", "v2"):
+        same_format = [r for r in records if r.schema_version == version]
+        if same_format:
+            found.append(max(same_format, key=version_order))
+            found.append(max(same_format, key=lambda r: (r.snapshot_date, r.id)))
     return found
 
 
-def opted_out(records: list[SourceRecord]) -> bool:
-    """v1 doesn't say when consent changed, so a v1 grant never cancels a v2 opt-out.
-
-    A v2 grant cancels a v1 opt-out only if it is dated after that v1 snapshot.
-    """
-    v1 = [r for r in records if r.schema_version == "v1"]
-    v2 = [r for r in records if r.schema_version == "v2"]
-    v1_opt_outs = [r for r in newest(v1) if r.data["outreach_consent"] == "revoked"] if v1 else []
-    if not v2:
-        return bool(v1_opt_outs)
-    consent = max(v2, key=version_order).data
-    if consent["outreach_consent"] == "revoked":
-        return True
-    if not v1_opt_outs:
+def identity_changed(records: list[SourceRecord]) -> bool:
+    """True when fewer than two of last name, birth year and phone agree between v1 and v2."""
+    latest = {}
+    for record in sorted(records, key=version_order):
+        latest[record.schema_version] = record.match
+    if len(latest) < 2:
         return False
-    if consent["outreach_consent"] != "granted" or not consent["consent_updated_at"]:
+    old, new = latest["v1"], latest["v2"]
+    agreeing = [
+        old.last_name == new.last_name,
+        old.birth_year == new.birth_year,
+        old.phone is not None and old.phone == new.phone,
+    ]
+    return sum(agreeing) < 2
+
+
+def reports_on(record: SourceRecord, gap: str) -> bool:
+    """v1 lists every open gap, so leaving one out means it is not open. v2 is a delta."""
+    if record.schema_version == "v1":
         return True
-    granted_on = parse_timestamp(consent["consent_updated_at"]).astimezone(timezone.utc).date()
-    return granted_on <= max(r.snapshot_date for r in v1_opt_outs)
+    return gap in record.data["open_gaps"] or gap in record.data["closed_gaps"]
+
+
+def latest_reports(group, versions, gap: str) -> list[SourceRecord]:
+    """The newest records that say whether the gap is open, more than one if they tie."""
+    found = []
+    for mbr_id in group:
+        records = [r for r in versions[mbr_id] if reports_on(r, gap)]
+        if records:
+            found.append(max(records, key=version_order))
+    newest = max(r.recency for r in found)
+    return [r for r in found if r.recency == newest]
 
 
 def merge_gaps(group, current, versions, claims) -> dict[str, tuple]:
-    """Measure -> (status, closed_on, claim_id).
+    """Measure -> (status, closed_on, claim_id, unconfirmed).
 
     Records tied for latest pool their open gaps. A claim closes a gap if the plan
-    received it after the last record that reports the gap as open.
+    received it after the last record that reports the gap as open. A gap that the
+    newest v2 record leaves out keeps its last known state and is marked unconfirmed.
     """
     winner = pick_winner(group, current)
-    tied = [current[m] for m in group if current[m].recency == winner.recency]
-    still_open = {gap for r in tied for gap in r.data["open_gaps"]}
     everything = [r for m in group for r in versions[m]]
     known = {gap for r in everything for gap in r.data["open_gaps"]}
     known |= {gap for r in everything for gap in r.data.get("closed_gaps", [])}
 
     gaps = {}
     for gap in sorted(known):
-        if gap not in still_open:
-            gaps[gap] = ("closed", winner.snapshot_date, None)
+        reports = latest_reports(group, versions, gap)
+        if not any(gap in r.data["open_gaps"] for r in reports):
+            gaps[gap] = ("closed", reports[0].snapshot_date, None, False)
             continue
         matching = sorted(
             (c for m in group for c in claims.get(m, []) if c.care_type == gap),
@@ -278,9 +315,10 @@ def merge_gaps(group, current, versions, claims) -> dict[str, tuple]:
         last_open = max(r.snapshot_date for r in everything if gap in r.data["open_gaps"])
         closing = [c for c in matching if c.received_date > last_open]
         if closing:
-            gaps[gap] = ("closed", closing[0].service_date, closing[0].id)
+            gaps[gap] = ("closed", closing[0].service_date, closing[0].id, False)
         else:
-            gaps[gap] = ("open", None, matching[0].id if matching else None)
+            unconfirmed = reports[0].recency != winner.recency
+            gaps[gap] = ("open", None, matching[0].id if matching else None, unconfirmed)
     return gaps
 
 
@@ -387,7 +425,8 @@ def save_gaps(conn, tenant_id, gaps, golden_ids):
     existing = {
         (golden_id, measure): tuple(state)
         for golden_id, measure, *state in conn.execute(
-            "SELECT golden_record_id, measure, status, closed_on, claim_id FROM member_gaps"
+            "SELECT golden_record_id, measure, status, closed_on, claim_id, unconfirmed"
+            " FROM member_gaps"
             " WHERE tenant_id = %s",
             (tenant_id,),
         )
@@ -401,13 +440,13 @@ def save_gaps(conn, tenant_id, gaps, golden_ids):
         if (golden_id, measure) not in existing:
             conn.execute(
                 "INSERT INTO member_gaps"
-                " (tenant_id, golden_record_id, measure, status, closed_on, claim_id)"
-                " VALUES (%s, %s, %s, %s, %s, %s)",
+                " (tenant_id, golden_record_id, measure, status, closed_on, claim_id, unconfirmed)"
+                " VALUES (%s, %s, %s, %s, %s, %s, %s)",
                 (tenant_id, golden_id, measure, *state),
             )
         elif existing[golden_id, measure] != state:
             conn.execute(
-                "UPDATE member_gaps SET status = %s, closed_on = %s, claim_id = %s"
+                "UPDATE member_gaps SET status = %s, closed_on = %s, claim_id = %s, unconfirmed = %s"
                 " WHERE tenant_id = %s AND golden_record_id = %s AND measure = %s",
                 (*state, tenant_id, golden_id, measure),
             )

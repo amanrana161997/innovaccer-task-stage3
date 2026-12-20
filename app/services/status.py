@@ -18,6 +18,8 @@ TOTALS = """
           WHERE tenant_id = %(t)s AND status = 'pending') AS pairs_waiting_for_review,
         (SELECT count(*) FROM golden_records WHERE tenant_id = %(t)s
           AND (outreach_consent = 'revoked' OR enrollment_status = 'deceased')) AS do_not_contact,
+        (SELECT count(*) FROM golden_records
+          WHERE tenant_id = %(t)s AND hold_reason IS NOT NULL) AS identity_unconfirmed,
         (SELECT count(*) FROM member_gaps
           WHERE tenant_id = %(t)s AND status = 'open') AS open_gaps,
         (SELECT count(*) FROM member_gaps

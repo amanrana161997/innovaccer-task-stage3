@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import pytest
 
 from app.db.migrate import rebuild_all
+from app.services.golden_records import HOLD_REASON
 from app.services.schema_v2 import from_v2
 from tests.conftest import DB, auth
 from tests.test_admin import status
@@ -95,22 +96,74 @@ def test_harborview_delta(api):
     assert golden("SYN-M-990042", "phone, last_contact_at") == (None, None)
 
     after = call_list(api)
-    assert (len(before), len(after)) == (98, 98)
-    assert before.keys() - after.keys() == {"SYN-M-117387", "SYN-M-124594"}
+    assert (len(before), len(after)) == (98, 96)
+    assert before.keys() - after.keys() == {
+        "SYN-M-082060", "SYN-M-117387", "SYN-M-124594", "SYN-M-600724"
+    }
     assert after.keys() - before.keys() == {"SYN-M-990041", "SYN-M-990042"}
-    # The claim arrived after both exports last reported Leon's gap as open.
-    assert after["SYN-M-082060"]["open_gaps"] == ["COL-E"]
     assert "ask_for_consent_first" in after["SYN-M-990041"]["warnings"]
     assert "no_usable_phone" in after["SYN-M-990042"]["warnings"]
 
 
 def test_v2_update_is_not_counted_as_a_call(api):
     load_everything(api)
-    otis = call_list(api)["SYN-M-600724"]
-    last_contact = datetime.fromisoformat(otis["last_contact_at"])
+    last_contact, outcome = golden("SYN-M-600724", "last_contact_at, last_contact_outcome")
     assert last_contact == datetime(2026, 9, 12, 22, 1, tzinfo=timezone.utc)
-    assert otis["last_contact_outcome"] == "reached"
-    assert otis["priority_parts"]["weeks_since_contact"] == 12
+    assert outcome == "reached"
+
+
+def test_members_whose_details_changed_are_held_with_a_reason(api):
+    load_everything(api)
+    held = worklist(api)["on_hold"]
+    assert [(h["mbr_id"], h["reason"]) for h in held] == [
+        ("SYN-M-082060", HOLD_REASON), ("SYN-M-600724", HOLD_REASON)
+    ]
+    assert "phone" not in held[0]
+    assert all(worklist(api, care_manager=m)["on_hold"] == [] for m in MANAGERS[1:])
+    assert worklist(api, tenant="otherplan")["on_hold"] == []
+    assert status(api)["totals"]["identity_unconfirmed"] == 4
+    # The other two are opted out or deceased, so lookup is where their flag shows.
+    for mbr_id in ("SYN-M-117387", "SYN-M-124594"):
+        found = api.get(f"/v1/members/{mbr_id}", headers=auth()).json()
+        assert (found["hold_reason"], found["do_not_contact"]) == (HOLD_REASON, True)
+
+
+def test_gaps_and_consent_of_the_held_members(api):
+    load_everything(api)
+    # v1 says unknown, v2 says granted. The claim arrived after CBP was last reported open.
+    leon = api.get("/v1/members/SYN-M-082060", headers=auth()).json()
+    assert leon["outreach_consent"] == "unknown"
+    assert [(g["measure"], g["status"]) for g in leon["gaps"]] == [("CBP", "closed"), ("COL-E", "open")]
+    # v2 leaves out the COL-E gap that v1 reported.
+    otis = api.get("/v1/members/SYN-M-600724", headers=auth()).json()
+    assert [(g["measure"], g["status"]) for g in otis["gaps"]] == [("CBP", "open"), ("COL-E", "open")]
+    assert otis["unconfirmed_gaps"] == ["COL-E"]
+
+
+@pytest.mark.parametrize(
+    "changes, held",
+    [
+        ({}, False),
+        ({"name": {"given": "Test", "family": "Married"}}, False),
+        ({"contact": {"phone": ""}}, False),
+        ({"dob_year": "1961"}, False),
+        ({"dob_year": "1961", "contact": {"phone": ""}}, True),
+        ({"dob_year": "1961", "name": {"given": "Test", "family": "Other"}}, True),
+    ],
+)
+def test_when_a_member_is_held(api, changes, held):
+    post(api, page(member()))
+    post(api, v2_page(v2(**changes)))
+    body = worklist(api)
+    assert (len(body["members"]), len(body["on_hold"])) == ((0, 1) if held else (1, 0))
+
+
+def test_a_corrected_v2_record_ends_the_hold(api):
+    post(api, page(member()))
+    post(api, v2_page(v2(dob_year="1961", contact={"phone": ""})))
+    assert len(worklist(api)["on_hold"]) == 1
+    post(api, v2_page(v2(source_updated_at="2026-12-15T00:00:00Z")))
+    assert (len(worklist(api)["members"]), worklist(api)["on_hold"]) == (1, [])
 
 
 def test_originals_are_kept(api):
@@ -159,23 +212,22 @@ def test_newest_record_wins_across_formats(api):
 
 V1_GRANT = member(last_contact_at="2026-12-15T10:00:00Z")
 V1_OPT_OUT = member(outreach_consent="revoked")
+V1_UNKNOWN = member(outreach_consent="unknown")
 
 
 @pytest.mark.parametrize(
     "v1_record, snapshot, v2_record, expected",
     [
-        # a newer v1 file has no consent date, so it can't cancel the opt-out
         (V1_GRANT, "2026-12-17", v2("revoked"), "revoked"),
-        # granted again after the v1 snapshot
-        (V1_OPT_OUT, "2026-12-10", v2("granted", "2026-12-12T00:00:00Z"), "granted"),
-        # an old grant in a newer record
-        (V1_OPT_OUT, "2026-12-10", v2("granted", "2026-06-01T00:00:00Z"), "revoked"),
-        (V1_OPT_OUT, "2026-12-10", v2("granted", None), "revoked"),
+        (V1_OPT_OUT, "2026-12-10", v2("granted"), "revoked"),
         (V1_OPT_OUT, "2026-12-10", v2("unknown", None), "revoked"),
+        (V1_UNKNOWN, "2026-12-10", v2("granted"), "unknown"),
+        (V1_GRANT, "2026-12-17", v2("unknown", None), "unknown"),
+        (V1_GRANT, "2026-12-17", v2("granted"), "granted"),
     ],
 )
 @pytest.mark.parametrize("v2_first", [True, False])
-def test_opt_outs_survive_the_overlap(api, v1_record, snapshot, v2_record, expected, v2_first):
+def test_strictest_consent_wins_in_both_directions(api, v1_record, snapshot, v2_record, expected, v2_first):
     files = [page(v1_record, snapshot=snapshot), v2_page(v2_record)]
     for raw in reversed(files) if v2_first else files:
         post(api, raw)
@@ -193,6 +245,22 @@ def test_gap_states(api):
     gaps = [{"measure": "CBP", "state": "closed"}, {"measure": "COL-E", "state": "open"}]
     post(api, v2_page(v2(gaps=gaps)))
     assert rows(GAPS) == [("T-1", "CBP", "closed"), ("T-1", "COL-E", "open")]
+
+
+def test_gap_missing_from_v2_stays_open_and_is_flagged(api):
+    post(api, page(member(open_gaps=["CBP", "COL-E"])))
+    post(api, v2_page(v2()))
+    (item,) = worklist(api)["members"]
+    assert item["open_gaps"] == ["CBP", "COL-E"]
+    assert item["warnings"] == ["gap_missing_from_v2"]
+
+    closed = [{"measure": "COL-E", "state": "closed"}]
+    post(api, v2_page(v2(gaps=closed, source_updated_at="2026-12-15T00:00:00Z")))
+    (item,) = worklist(api)["members"]
+    assert (item["open_gaps"], item["warnings"]) == (["CBP"], ["gap_missing_from_v2"])
+
+    post_claims(api, claim(received_date="2026-12-16"))
+    assert worklist(api)["members"] == []
 
 
 @pytest.mark.parametrize("received, status", [("2026-12-10", "open"), ("2026-12-14", "closed")])
@@ -253,23 +321,35 @@ def test_unreadable_v2_file_is_refused(api, changes, detail):
 def test_v2_can_be_switched_off_and_on_again(api, monkeypatch):
     load_pages(api)
     post_claims(api, raw=(DATA / "recent_claims.json").read_bytes())
-    v1_only = (rows(PEOPLE), rows(GAPS))
+    v1_people, v1_gaps = rows(PEOPLE), rows(GAPS)
     post(api, V2_FILE)
     record(api, mbr_id="SYN-M-990041")
     with_v2 = (rows(PEOPLE), rows(GAPS))
-    assert with_v2 != v1_only
 
     monkeypatch.setenv("SCHEMA_V2_ENABLED", "false")
     rebuild_all(DB)
-    assert (rows(PEOPLE), rows(GAPS)) == v1_only
+    switched_off = rows(PEOPLE)
+    assert rows(GAPS) == v1_gaps
+    # Back to v1 details, except that v2's opt-out, death and unknown consent still count.
+    assert [p[:9] for p in switched_off] == [p[:9] for p in v1_people]
+    assert golden("SYN-M-117387", "last_name, outreach_consent") == ("Kowalczyk", "revoked")
+    assert golden("SYN-M-124594", "last_name, enrollment_status") == ("Prewitt", "deceased")
+    assert len(set(switched_off) - set(v1_people)) == 2
+    assert len(call_list(api)) == 96
+    record(api, "key-00002", mbr_id="SYN-M-117387")
+    assert golden("SYN-M-117387", "outreach_consent") == ("revoked",)
+    rebuild_all(DB)
+    switched_off = rows(PEOPLE)
     assert total("source_records") == 121
     assert status(api)["totals"]["member_ids"] == 115
     assert status(api)["member_ids_equal_golden_plus_merged"] is True
     assert post(api, V2_FILE).json()["detail"] == "schema v2 is switched off"
     assert api.get("/v1/members/SYN-M-990041", headers=auth()).status_code == 404
     load_pages(api)
-    assert (rows(PEOPLE), rows(GAPS)) == v1_only
+    assert (rows(PEOPLE), rows(GAPS)) == (switched_off, v1_gaps)
 
     monkeypatch.setenv("SCHEMA_V2_ENABLED", "true")
     rebuild_all(DB)
-    assert (rows(PEOPLE), rows(GAPS)) == with_v2
+    assert rows(GAPS) == with_v2[1]
+    called = "SYN-M-117387"
+    assert [p for p in rows(PEOPLE) if p[0] != called] == [p for p in with_v2[0] if p[0] != called]

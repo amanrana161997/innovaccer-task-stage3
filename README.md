@@ -93,7 +93,8 @@ Everything under `/v1` needs `Authorization: Bearer <token>`.
 | **Golden records** | **112** | **114** |
 | Pairs waiting for review | 1 | 1 |
 | Do not contact | 13 | 15 (1 more opted out, 1 deceased) |
-| **Call list** | **98** | **98** (2 people leave, 2 join) |
+| Held until identity is confirmed | 0 | 4 (2 would otherwise be on the call list) |
+| **Call list** | **98** | **96** |
 
 Loading the files again, or in another order, gives the same result.
 
@@ -104,21 +105,30 @@ without one as v1, and any other version is refused. v2 records are stored as re
 the v1 field names when golden records are built (`app/services/schema_v2.py`), so matching, the worklist
 and the API did not change.
 
-- **Same ID, same member.** The mapping note says IDs keep the same values, so a v2 record updates the member
+- **Same ID, same member.** Harborview confirmed that IDs are never reissued, so a v2 record updates the member
   with that ID. The v1 original stays in `source_records`.
 - **Newest record wins.** `source_updated_at` for v2 against `last_contact_at` for v1.
-- **An update is not a call.** v2 has no last contact, outcome or sex, so those stay as v1 last reported them.
-- **Opt-outs.** v1 does not say when consent changed, so a v1 grant never cancels a v2 opt-out. A v2 grant
-  cancels a v1 opt-out only if `consent.updated_at` is after that v1 snapshot.
-- **Gaps.** The newest record's list is used, so a gap it no longer mentions counts as closed. A claim closes
-  a gap if it was received after the last record, v1 or v2, that reports the gap open.
+- **Identity holds.** If fewer than two of last name, birth year and phone agree between v1 and v2, the member is
+  updated but not called. The worklist shows them under `on_hold` with the reason, and lookup shows `hold_reason`.
+- **Strictest consent wins.** Between v1 and v2, `revoked` beats `unknown`, which beats `granted`, whatever the
+  dates. Within one format, a newer record can still grant consent again. The worklist is read from the database
+  on every request, so there is no cached list to go stale.
+- **v2 is a delta.** Members missing from the file stay as they are. A gap missing from a v2 record is not proof of
+  closure, so it stays open and is flagged (`unconfirmed_gaps`, and `gap_missing_from_v2` on the worklist).
+- **Claims.** A claim closes a gap if it was received after the last record, v1 or v2, that reports the gap open.
+- **An update is not a call.** v2 has no last contact, outcome or sex, so those stay as v1 last reported them, plus
+  calls recorded here. There is no other source for contact dates yet.
 
-**Open question for Harborview.** All four IDs that appear in both formats (`SYN-M-082060`, `SYN-M-117387`,
-`SYN-M-124594`, `SYN-M-600724`) have a different last name, birth year and phone in v2. We trust the ID. If IDs
-were reused, these golden records mix two people's history.
+**To confirm with Corvana**
+
+- `SYN-M-082060`, `SYN-M-117387`, `SYN-M-124594` and `SYN-M-600724` have a different last name, birth year and phone
+  in v2. All four are held. A hold ends when a corrected record arrives; there is no manual release yet.
+- `SYN-M-600724` has a COL-E gap in v1 that v2 does not list, and so does `SYN-M-124594` with CBP.
 
 **Rollback.** Set `SCHEMA_V2_ENABLED=false` and redeploy. Golden records are rebuilt from v1 data, v2 files are
-refused, and stored v2 records are kept. Set it back to `true` to restore them. Use the switch rather than
+refused, and stored v2 records are kept. Opt-outs, unknown consent and deaths reported by v2 still apply, so a
+rollback never puts someone back on the call list who should not be called. Holds are lifted, because the
+v1 details are in use again. Set it back to `true` to restore them. Use the switch rather than
 deploying an older version, which cannot read stored v2 records.
 
 ## Data issues found
@@ -152,8 +162,8 @@ longer supports.
 snapshot, then active over pending, then lowest member ID, and open gaps from tied records are
 pooled. For two versions of the *same* ID with identical dates, the one received last wins.
 
-**Do not contact.** An opt-out or death on any of a person's records applies to the person. `unknown`
-is not an opt-out, so those members are listed with "ask for consent first".
+**Do not contact.** The strictest consent on any of a person's records applies to the person, and so does a death.
+`unknown` is not an opt-out, so those members are listed with "ask for consent first".
 
 **Claims.** The file's `code` is stored as `claims.care_type`. Only `closes_gap` claims count. A claim closes a gap if it was *received* after the
 last record that reports the gap open. If the plan already had the claim and still reports the gap open, the gap stays open
