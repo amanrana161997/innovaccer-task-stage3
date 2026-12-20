@@ -1,16 +1,26 @@
 import hashlib
 import json
-from datetime import date
+from dataclasses import dataclass
+from datetime import date, timezone
 
 from psycopg.types.json import Jsonb
 
+from app.core.config import v2_enabled
 from app.db.pool import tenant_tx
 from app.services.golden_records import lock_tenant, rebuild
-from app.services.validation import claim_error, member_error, parse_timestamp
+from app.services.schema_v2 import from_v2
+from app.services.validation import claim_error, member_error, parse_timestamp, v2_error
 
 
 class InvalidFile(Exception):
     pass
+
+
+@dataclass
+class MemberPage:
+    schema_version: str
+    records: list
+    exported_on: date
 
 
 def content_hash(value) -> str:
@@ -20,15 +30,14 @@ def content_hash(value) -> str:
 
 def import_members(pool, tenant_id: int, file_name: str, raw: bytes) -> dict:
     def save(conn, import_id):
-        records, snapshot_date = parse_member_page(raw)
-        return save_members(conn, tenant_id, import_id, records, snapshot_date)
+        return save_members(conn, tenant_id, import_id, parse_member_page(raw))
 
     return run_import(pool, tenant_id, "members", file_name, raw, save)
 
 
 def import_claims(pool, tenant_id: int, file_name: str, raw: bytes) -> dict:
     def save(conn, import_id):
-        return save_claims(conn, tenant_id, import_id, parse_page(raw)["data"])
+        return save_claims(conn, tenant_id, import_id, get_list(parse_json(raw), "data"))
 
     return run_import(pool, tenant_id, "claims", file_name, raw, save)
 
@@ -70,47 +79,88 @@ def fail_import(pool, tenant_id: int, import_id: int, error: str):
         )
 
 
-def parse_page(raw: bytes) -> dict:
+def parse_json(raw: bytes) -> dict:
     try:
         page = json.loads(raw)
     except ValueError as exc:
         raise InvalidFile("not valid JSON") from exc
-    if not isinstance(page, dict) or not isinstance(page.get("data"), list):
-        raise InvalidFile("expected an object with a data list")
+    if not isinstance(page, dict):
+        raise InvalidFile("expected an object")
     return page
 
 
-def parse_member_page(raw: bytes) -> tuple[list, date]:
-    page = parse_page(raw)
+def get_list(page: dict, key: str) -> list:
+    if not isinstance(page.get(key), list):
+        raise InvalidFile(f"expected an object with a {key} list")
+    return page[key]
+
+
+def parse_member_page(raw: bytes) -> MemberPage:
+    """v1 files carry no schema_version."""
+    page = parse_json(raw)
+    version = page.get("schema_version")
+    if version is None:
+        records = get_list(page, "data")
+        try:
+            return MemberPage("v1", records, date.fromisoformat(page.get("snapshot_date")))
+        except (TypeError, ValueError) as exc:
+            raise InvalidFile("missing or invalid snapshot_date") from exc
+    if version != "2.0":
+        raise InvalidFile("unsupported schema_version")
+    if not v2_enabled():
+        raise InvalidFile("schema v2 is switched off")
+    records = get_list(page, "records")
     try:
-        return page["data"], date.fromisoformat(page.get("snapshot_date"))
+        return MemberPage("v2", records, parse_timestamp(page.get("generated_at")).date())
     except (TypeError, ValueError) as exc:
-        raise InvalidFile("missing or invalid snapshot_date") from exc
+        raise InvalidFile("missing or invalid generated_at") from exc
 
 
-def save_members(conn, tenant_id, import_id, records, snapshot_date) -> dict:
-    counts = {"received": len(records), "new": 0, "duplicate": 0, "rejected": 0}
-    for record in records:
-        reason = member_error(record, snapshot_date)
+def read_member(page: MemberPage, record) -> tuple:
+    """Returns (error, event_at, snapshot_date, content_hash) for one record."""
+    if page.schema_version == "v2":
+        member = from_v2(record)
+        error = member_error(member, page.exported_on) or v2_error(member, page.exported_on)
+        if error:
+            return error, None, None, None
+        updated_at = parse_timestamp(member["source_updated_at"])
+        # A delta file can carry old records, so each one is dated by its own timestamp.
+        updated_on = updated_at.astimezone(timezone.utc).date()
+        return None, updated_at, updated_on, content_hash(["v2", record])
+
+    error = member_error(record, page.exported_on)
+    if error:
+        return error, None, None, None
+    last_contact = record.get("last_contact_at")
+    event_at = parse_timestamp(last_contact) if last_contact else None
+    # The snapshot date is part of the version, so a member who changes
+    # and later changes back still gets a new row.
+    version_hash = content_hash([page.exported_on.isoformat(), record])
+    return None, event_at, page.exported_on, version_hash
+
+
+def save_members(conn, tenant_id, import_id, page: MemberPage) -> dict:
+    counts = {"received": len(page.records), "new": 0, "duplicate": 0, "rejected": 0}
+    for record in page.records:
+        reason, event_at, snapshot_date, version_hash = read_member(page, record)
         if reason:
             reject(conn, tenant_id, import_id, "members", reason, record)
             counts["rejected"] += 1
             continue
 
-        last_contact = record.get("last_contact_at")
         inserted = conn.execute(
             "INSERT INTO source_records (tenant_id, file_import_id, mbr_id, content_hash,"
-            " record_data, event_at, snapshot_date) VALUES (%s, %s, %s, %s, %s, %s, %s)"
+            " schema_version, record_data, event_at, snapshot_date)"
+            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s)"
             " ON CONFLICT (tenant_id, mbr_id, content_hash) DO NOTHING",
             (
                 tenant_id,
                 import_id,
-                record["mbr_id"],
-                # The snapshot date is part of the version, so a member who changes
-                # and later changes back still gets a new row.
-                content_hash([snapshot_date.isoformat(), record]),
+                record["member_id" if page.schema_version == "v2" else "mbr_id"],
+                version_hash,
+                page.schema_version,
                 Jsonb(record),
-                parse_timestamp(last_contact) if last_contact else None,
+                event_at,
                 snapshot_date,
             ),
         ).rowcount

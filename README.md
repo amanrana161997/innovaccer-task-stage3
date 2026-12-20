@@ -8,8 +8,8 @@ Python, FastAPI and Postgres. The scaling design is in [docs/architecture.md](do
 
 ## Try it live
 
-- API: https://innovaccer-task.onrender.com/docs. Click **Authorize** and paste the token below.
-- Status page: https://innovaccer-task.onrender.com/admin, with the same token.
+- API: https://innovaccer-task-stage3.onrender.com/docs. Click **Authorize** and paste the token below.
+- Status page: https://innovaccer-task-stage3.onrender.com/admin, with the same token.
 
 The sample files are already loaded. Good first calls are `GET /v1/worklist` with care manager `Huang J.`,
 and `GET /v1/members/SYN-M-338089`, a duplicate ID that returns the merged person. The free host sleeps when
@@ -20,7 +20,7 @@ idle, so the first load can take a minute.
 Token for the live demo:
 
 ```
-cc787627911819082076d7273ada3363d875eef6fcc5b46a
+db9e5a03ee69426171c20ef69134cde52c9557629adaf46a
 ```
 
 It is public only because this is a demo with synthetic data. A real deployment would never publish a token.
@@ -51,7 +51,8 @@ Run the tests with `.venv/bin/python -m pytest`. They wipe and rebuild `members_
 
 ## Deploy
 
-Set two environment variables: `DATABASE_URL` and `TENANT_TOKENS`. The live service runs on Render's Python
+Set two environment variables: `DATABASE_URL` and `TENANT_TOKENS`. `SCHEMA_V2_ENABLED` is optional (see
+[Schema v2 cutover](#schema-v2-cutover)). The live service runs on Render's Python
 runtime with a Postgres database and this start command:
 
 ```sh
@@ -70,7 +71,7 @@ Everything under `/v1` needs `Authorization: Bearer <token>`.
 
 | Request | What it does |
 |---|---|
-| `POST /v1/imports/members?file_name=` | Load one page of the member export |
+| `POST /v1/imports/members?file_name=` | Load one page of the member export, v1 or v2 |
 | `POST /v1/imports/claims?file_name=` | Load a claims file |
 | `GET /v1/members/{mbr_id}` | One person, by any ID a plan has used for them |
 | `GET /v1/members` | Filter by `care_manager`, `risk_level`, `measure`, `gap_status` |
@@ -85,9 +86,40 @@ Everything under `/v1` needs `Authorization: Bearer <token>`.
 
 ## Result on the sample files
 
-115 records in, 3 merged away, 1 pair sent to review, **112 golden records**. Claims close
-4 gaps. 13 people have opted out and 1 has no open gap left, so **98 people** are on the
-call list. Loading the files again, or in another order, gives the same result.
+| | v1 files and claims | With the v2 file |
+|---|---|---|
+| Member IDs | 115 | 117 |
+| Merged into another record | 3 | 3 |
+| **Golden records** | **112** | **114** |
+| Pairs waiting for review | 1 | 1 |
+| Do not contact | 13 | 15 (1 more opted out, 1 deceased) |
+| **Call list** | **98** | **98** (2 people leave, 2 join) |
+
+Loading the files again, or in another order, gives the same result.
+
+## Schema v2 cutover
+
+Both formats go to `POST /v1/imports/members`. A file with `schema_version` `2.0` is read as v2, a file
+without one as v1, and any other version is refused. v2 records are stored as received and converted to
+the v1 field names when golden records are built (`app/services/schema_v2.py`), so matching, the worklist
+and the API did not change.
+
+- **Same ID, same member.** The mapping note says IDs keep the same values, so a v2 record updates the member
+  with that ID. The v1 original stays in `source_records`.
+- **Newest record wins.** `source_updated_at` for v2 against `last_contact_at` for v1.
+- **An update is not a call.** v2 has no last contact, outcome or sex, so those stay as v1 last reported them.
+- **Opt-outs.** v1 does not say when consent changed, so a v1 grant never cancels a v2 opt-out. A v2 grant
+  cancels a v1 opt-out only if `consent.updated_at` is after that v1 snapshot.
+- **Gaps.** The newest record's list is used, so a gap it no longer mentions counts as closed. A claim closes
+  a gap if it was received after the last record, v1 or v2, that reports the gap open.
+
+**Open question for Harborview.** All four IDs that appear in both formats (`SYN-M-082060`, `SYN-M-117387`,
+`SYN-M-124594`, `SYN-M-600724`) have a different last name, birth year and phone in v2. We trust the ID. If IDs
+were reused, these golden records mix two people's history.
+
+**Rollback.** Set `SCHEMA_V2_ENABLED=false` and redeploy. Golden records are rebuilt from v1 data, v2 files are
+refused, and stored v2 records are kept. Set it back to `true` to restore them. Use the switch rather than
+deploying an older version, which cannot read stored v2 records.
 
 ## Data issues found
 
@@ -124,7 +156,7 @@ pooled. For two versions of the *same* ID with identical dates, the one received
 is not an opt-out, so those members are listed with "ask for consent first".
 
 **Claims.** The file's `code` is stored as `claims.care_type`. Only `closes_gap` claims count. A claim closes a gap if it was *received* after the
-snapshot. If the plan already had the claim and still reports the gap open, the gap stays open
+last record that reports the gap open. If the plan already had the claim and still reports the gap open, the gap stays open
 and `member_gaps.claim_id` points to the claim. An extra call costs less than missed care.
 
 **Priority.** Risk tier (Low 1 to Very High 4) × open gaps + full weeks since last contact, at

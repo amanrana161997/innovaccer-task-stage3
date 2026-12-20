@@ -4,6 +4,7 @@ import psycopg
 
 from app.core.config import database_url, tenant_tokens
 from app.core.security import hash_token
+from app.services.golden_records import lock_tenant, rebuild
 
 MIGRATIONS = Path(__file__).parent / "migrations"
 
@@ -54,5 +55,15 @@ def migrate(url: str, raw_tokens: str = "") -> list[str]:
     return applied
 
 
+def rebuild_all(url: str):
+    """Apply the v2 switch to golden records that are already saved."""
+    with psycopg.connect(url) as conn:
+        for (tenant_id,) in conn.execute("SELECT id FROM tenants ORDER BY id").fetchall():
+            conn.execute("SELECT set_config('app.tenant_id', %s, true)", (str(tenant_id),))
+            lock_tenant(conn, tenant_id)
+            rebuild(conn, tenant_id)
+
+
 if __name__ == "__main__":
     print("applied:", migrate(database_url(), tenant_tokens()))
+    rebuild_all(database_url())

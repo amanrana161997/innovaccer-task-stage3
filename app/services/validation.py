@@ -58,6 +58,23 @@ def member_error(record, snapshot_date: date) -> str | None:
     return None
 
 
+def v2_error(record: dict, exported_on: date) -> str | None:
+    """Extra checks for the two timestamps that only v2 has."""
+    if record["closed_gaps"] and not all(has_text(gap) for gap in record["closed_gaps"]):
+        return "invalid gaps"
+    for field in ("source_updated_at", "consent_updated_at"):
+        value = record[field]
+        if value is None and field == "consent_updated_at":
+            continue
+        try:
+            updated_on = parse_timestamp(value).date()
+        except (TypeError, ValueError):
+            return f"invalid {field}"
+        if updated_on > exported_on + timedelta(days=1):
+            return f"{field} is after the export"
+    return None
+
+
 def claim_error(record) -> str | None:
     if not isinstance(record, dict):
         return "record is not an object"

@@ -2,13 +2,15 @@ from datetime import datetime, timezone
 
 from psycopg.rows import dict_row
 
+from app.core.config import v2_enabled
 from app.db.pool import tenant_tx
 from app.services.worklist import MAX_WEEKS, WORKLIST
 
 TOTALS = """
     SELECT
         (SELECT count(*) FROM source_records WHERE tenant_id = %(t)s) AS source_record_versions,
-        (SELECT count(DISTINCT mbr_id) FROM source_records WHERE tenant_id = %(t)s) AS member_ids,
+        (SELECT count(DISTINCT mbr_id) FROM source_records WHERE tenant_id = %(t)s
+          AND (%(v2)s OR schema_version = 'v1')) AS member_ids,
         (SELECT count(*) FROM golden_records WHERE tenant_id = %(t)s) AS golden_records,
         (SELECT count(*) FROM member_ids m JOIN golden_records g ON g.id = m.golden_record_id
           WHERE m.tenant_id = %(t)s AND m.mbr_id <> g.primary_mbr_id) AS merged_into_another,
@@ -32,7 +34,7 @@ TOTALS = """
 def get_status(pool, tenant_id: int) -> dict:
     with tenant_tx(pool, tenant_id) as conn:
         cursor = conn.cursor(row_factory=dict_row)
-        totals = cursor.execute(TOTALS, {"t": tenant_id}).fetchone()
+        totals = cursor.execute(TOTALS, {"t": tenant_id, "v2": v2_enabled()}).fetchone()
         everyone = {
             "tenant_id": tenant_id,
             "care_manager": None,

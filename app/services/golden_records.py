@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 
+from app.core.config import v2_enabled
 from app.services.matching import (
     MatchFields,
     find_unclear_pairs,
@@ -9,6 +10,8 @@ from app.services.matching import (
     normalize_name,
     normalize_phone,
 )
+from app.services.schema_v2 import from_v2
+from app.services.validation import parse_timestamp
 
 COLUMNS = (
     "first_name",
@@ -52,6 +55,7 @@ class SourceRecord:
     data: dict
     event_at: datetime | None
     snapshot_date: date
+    schema_version: str
     match: MatchFields
 
     @property
@@ -117,12 +121,15 @@ def version_order(record: SourceRecord):
 def load_versions(conn, tenant_id, mbr_ids=None) -> dict[str, list[SourceRecord]]:
     versions = {}
     for row in conn.execute(
-        "SELECT id, mbr_id, record_data, event_at, snapshot_date"
+        "SELECT id, mbr_id, record_data, event_at, snapshot_date, schema_version"
         " FROM source_records WHERE tenant_id = %s"
-        " AND (%s::text[] IS NULL OR mbr_id = ANY(%s)) ORDER BY mbr_id",
-        (tenant_id, mbr_ids, mbr_ids),
+        " AND (%s::text[] IS NULL OR mbr_id = ANY(%s))"
+        " AND (%s OR schema_version = 'v1') ORDER BY mbr_id",
+        (tenant_id, mbr_ids, mbr_ids, v2_enabled()),
     ):
-        record_id, mbr_id, data, event_at, snapshot_date = row
+        record_id, mbr_id, data, event_at, snapshot_date, schema_version = row
+        if schema_version == "v2":
+            data = from_v2(data)
         match = MatchFields(
             mbr_id=mbr_id,
             first_name=data.get("first_name") or "",
@@ -131,7 +138,7 @@ def load_versions(conn, tenant_id, mbr_ids=None) -> dict[str, list[SourceRecord]
             phone=normalize_phone(data.get("phone")),
         )
         versions.setdefault(mbr_id, []).append(
-            SourceRecord(record_id, mbr_id, data, event_at, snapshot_date, match)
+            SourceRecord(record_id, mbr_id, data, event_at, snapshot_date, schema_version, match)
         )
     return versions
 
@@ -182,38 +189,85 @@ def merge_fields(group, current, versions, outcomes) -> tuple:
     winner = pick_winner(group, current)
     values = {column: winner.data.get(column) for column in COLUMNS}
     values["phone"] = winner.match.phone
-    values["last_contact_at"] = winner.event_at
+
+    # v2 has no contact history or sex, and its event time is not a call.
+    history = latest_v1(group, versions) if winner.schema_version == "v2" else winner
+    values["sex"] = history.data.get("sex") if history else None
+    values["last_contact_at"] = history.event_at if history else None
+    values["last_contact_outcome"] = history.data.get("last_contact_outcome") if history else None
 
     calls = sorted(
         (o for m in group for o in outcomes.get(m, [])), key=lambda o: (o.contacted_at, o.id)
     )
-    if calls and calls[-1].contacted_at >= (winner.event_at or NEVER):
+    if calls and calls[-1].contacted_at >= (values["last_contact_at"] or NEVER):
         values["last_contact_at"] = calls[-1].contacted_at
         values["last_contact_outcome"] = calls[-1].outcome
 
     # Opt-out and death on any record apply to the person, even if another is newer.
-    latest = [current[m].data for m in group]
-    latest += [max(versions[m], key=lambda r: (r.snapshot_date, r.id)).data for m in group]
-    if any(d["outreach_consent"] == "revoked" for d in latest):
+    if any(opted_out(versions[m]) for m in group):
         values["outreach_consent"] = "revoked"
-    if any(d["enrollment_status"] == "deceased" for d in latest):
+    if any(r.data["enrollment_status"] == "deceased" for m in group for r in newest(versions[m])):
         values["enrollment_status"] = "deceased"
     return tuple(values[column] for column in COLUMNS)
+
+
+def latest_v1(group, versions) -> SourceRecord | None:
+    found = {}
+    for mbr_id in group:
+        records = [r for r in versions[mbr_id] if r.schema_version == "v1"]
+        if records:
+            found[mbr_id] = max(records, key=version_order)
+    return pick_winner(list(found), found) if found else None
+
+
+def newest(records: list[SourceRecord]) -> list[SourceRecord]:
+    """The newest record by event time, by snapshot and, during the overlap, from v2."""
+    found = [
+        max(records, key=version_order),
+        max(records, key=lambda r: (r.snapshot_date, r.id)),
+    ]
+    from_v2_file = [r for r in records if r.schema_version == "v2"]
+    if from_v2_file:
+        found.append(max(from_v2_file, key=version_order))
+    return found
+
+
+def opted_out(records: list[SourceRecord]) -> bool:
+    """v1 doesn't say when consent changed, so a v1 grant never cancels a v2 opt-out.
+
+    A v2 grant cancels a v1 opt-out only if it is dated after that v1 snapshot.
+    """
+    v1 = [r for r in records if r.schema_version == "v1"]
+    v2 = [r for r in records if r.schema_version == "v2"]
+    v1_opt_outs = [r for r in newest(v1) if r.data["outreach_consent"] == "revoked"] if v1 else []
+    if not v2:
+        return bool(v1_opt_outs)
+    consent = max(v2, key=version_order).data
+    if consent["outreach_consent"] == "revoked":
+        return True
+    if not v1_opt_outs:
+        return False
+    if consent["outreach_consent"] != "granted" or not consent["consent_updated_at"]:
+        return True
+    granted_on = parse_timestamp(consent["consent_updated_at"]).astimezone(timezone.utc).date()
+    return granted_on <= max(r.snapshot_date for r in v1_opt_outs)
 
 
 def merge_gaps(group, current, versions, claims) -> dict[str, tuple]:
     """Measure -> (status, closed_on, claim_id).
 
     Records tied for latest pool their open gaps. A claim closes a gap if the plan
-    received it after the snapshot that reports the gap as open.
+    received it after the last record that reports the gap as open.
     """
     winner = pick_winner(group, current)
     tied = [current[m] for m in group if current[m].recency == winner.recency]
     still_open = {gap for r in tied for gap in r.data["open_gaps"]}
-    ever_open = {gap for m in group for r in versions[m] for gap in r.data["open_gaps"]}
+    everything = [r for m in group for r in versions[m]]
+    known = {gap for r in everything for gap in r.data["open_gaps"]}
+    known |= {gap for r in everything for gap in r.data.get("closed_gaps", [])}
 
     gaps = {}
-    for gap in sorted(ever_open):
+    for gap in sorted(known):
         if gap not in still_open:
             gaps[gap] = ("closed", winner.snapshot_date, None)
             continue
@@ -221,7 +275,8 @@ def merge_gaps(group, current, versions, claims) -> dict[str, tuple]:
             (c for m in group for c in claims.get(m, []) if c.care_type == gap),
             key=lambda c: (c.service_date, c.received_date, c.content_hash),
         )
-        closing = [c for c in matching if c.received_date > winner.snapshot_date]
+        last_open = max(r.snapshot_date for r in everything if gap in r.data["open_gaps"])
+        closing = [c for c in matching if c.received_date > last_open]
         if closing:
             gaps[gap] = ("closed", closing[0].service_date, closing[0].id)
         else:
@@ -314,6 +369,11 @@ def save_member_ids(conn, tenant_id, groups, golden_ids):
                     " WHERE tenant_id = %s AND mbr_id = %s",
                     (golden_id, tenant_id, mbr_id),
                 )
+    # Only happens when v2 is switched off: IDs that only v2 knew are hidden again.
+    current = [mbr_id for group in groups for mbr_id in group]
+    conn.execute(
+        "DELETE FROM member_ids WHERE tenant_id = %s AND mbr_id <> ALL(%s)", (tenant_id, current)
+    )
 
 
 def delete_stale_golden_records(conn, tenant_id, golden):
